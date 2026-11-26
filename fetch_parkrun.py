@@ -6,11 +6,11 @@ from datetime import datetime, timezone
 from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
+
 SHOPIFY_ACCESS_TOKEN = os.environ["SHOPIFY_ACCESS_TOKEN"].strip()
 SHOPIFY_STORE = "coogee-run-club"
 GRAPHQL_URL = f"https://{SHOPIFY_STORE}://"
 PARKRUN_BASE_URL = "https://parkrun.com.au{}/"
-
 
 
 def graphql_request(query: str, variables: dict | None = None) -> dict:
