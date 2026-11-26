@@ -7,11 +7,10 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
 SHOPIFY_ACCESS_TOKEN = os.environ["SHOPIFY_ACCESS_TOKEN"].strip()
-# Strips accidental https:// or .myshopify.com if present in the secret
-RAW_STORE = os.environ.get("SHOPIFY_STORE", "coogee-run-club").strip()
-SHOPIFY_STORE = re.sub(r"^https?://|\.myshopify\.com.*$", "", RAW_STORE)
+SHOPIFY_STORE = "coogee-run-club"
 GRAPHQL_URL = f"https://{SHOPIFY_STORE}://"
 PARKRUN_BASE_URL = "https://parkrun.com.au{}/"
+
 
 
 def graphql_request(query: str, variables: dict | None = None) -> dict:
