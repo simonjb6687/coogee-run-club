@@ -1,327 +1,210 @@
-const https = require('https');
+import os
+import random
+import re
+import time
+from datetime import datetime, timezone
+import requests as std_requests
+from bs4 import BeautifulSoup
+from curl_cffi import requests as cffi_requests
 
-const SHOPIFY_ACCESS_TOKEN = process.env.SHOPIFY_ACCESS_TOKEN;
-const SHOPIFY_STORE = 'coogee-run-club';
-const GRAPHQL_URL = `https://${SHOPIFY_STORE}.myshopify.com/admin/api/2026-07/graphql.json`;
+SHOPIFY_ACCESS_TOKEN = os.environ["SHOPIFY_ACCESS_TOKEN"]
+SHOPIFY_STORE = os.environ.get("SHOPIFY_STORE", "coogee-run-club")
+GRAPHQL_URL = f"https://{SHOPIFY_STORE}.myshopify.com/admin/api/2026-07/graphql.json"
+PARKRUN_BASE_URL = "https://parkrun.com.au{}/"
 
-const PARKRUN_API = 'api.parkrun.com';
-const PARKRUN_CLIENT_ID = 'netdreams-iphone-s01';
-const PARKRUN_CLIENT_SECRET = 'gfKbDD6NJkYoFmkisR(iVFopQCKWzbQeQgZAZZKK';
-const PARKRUN_USER = process.env.PARKRUN_ATHLETE_ID;
-const PARKRUN_PASS = process.env.PARKRUN_PASSWORD;
 
-const RUN_MILESTONES = [25, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500];
-const VOLUNTEER_MILESTONES = [25, 50, 100, 150, 200, 250];
-
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
-}
-
-function httpsRequest(options, postData) {
-  return new Promise((resolve, reject) => {
-    const req = https.request(options, res => {
-      let data = '';
-      res.on('data', chunk => (data += chunk));
-      res.on('end', () => {
-        if (res.statusCode >= 400) {
-          reject(new Error(`HTTP ${res.statusCode}: ${data.substring(0, 300)}`));
-          return;
-        }
-        try { resolve(JSON.parse(data)); }
-        catch (e) { resolve(data); }
-      });
-    });
-    req.on('error', reject);
-    if (postData) req.write(postData);
-    req.end();
-  });
-}
-
-async function parkrunAuth() {
-  if (!PARKRUN_USER || !PARKRUN_PASS) {
-    throw new Error('PARKRUN_ATHLETE_ID and PARKRUN_PASSWORD env vars required');
-  }
-  const body = `username=${encodeURIComponent(PARKRUN_USER)}&password=${encodeURIComponent(PARKRUN_PASS)}&scope=app&grant_type=password`;
-  const auth = Buffer.from(`${PARKRUN_CLIENT_ID}:${PARKRUN_CLIENT_SECRET}`).toString('base64');
-  const res = await httpsRequest({
-    hostname: PARKRUN_API,
-    path: '/user_auth.php',
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Authorization': `Basic ${auth}`,
-      'User-Agent': 'parkrun/1.2.7 CFNetwork/1121.2.2 Darwin/19.3.0',
-      'Content-Length': Buffer.byteLength(body),
-    },
-  }, body);
-  if (!res.access_token) throw new Error('Auth failed: ' + JSON.stringify(res).substring(0, 200));
-  console.log('Authenticated with parkrun API');
-  return res.access_token;
-}
-
-function parkrunGet(path, token, params) {
-  const qs = new URLSearchParams({
-    expandedDetails: 'true',
-    access_token: token,
-    scope: 'app',
-    ...params,
-  }).toString();
-  return httpsRequest({
-    hostname: PARKRUN_API,
-    path: `${path}?${qs}`,
-    method: 'GET',
-    headers: {
-      'User-Agent': 'parkrun/1.2.7 CFNetwork/1121.2.2 Darwin/19.3.0',
-      'Accept': 'application/json',
-    },
-  });
-}
-
-async function getRunCount(token, athleteId) {
-  try {
-    const res = await parkrunGet('/v1/hasrun/count/Run', token, {
-      athleteId: String(athleteId),
-      offset: '0',
-    });
-    return parseInt(res?.data?.TotalRuns?.[0]?.RunTotal, 10) || 0;
-  } catch (e) {
-    console.log(`  Run count failed for ${athleteId}: ${e.message}`);
-    return 0;
-  }
-}
-
-async function getVolunteerCount(token, athleteId) {
-  try {
-    const res = await parkrunGet('/v1/hasrun/count/Volunteer', token, {
-      athleteId: String(athleteId),
-      offset: '0',
-    });
-    if (res?.data?.TotalVolunteers?.[0]?.VolunteerTotal) {
-      return parseInt(res.data.TotalVolunteers[0].VolunteerTotal, 10) || 0;
+def graphql_request(query: str, variables: dict | None = None) -> dict:
+    headers = {
+        "Content-Type": "application/json",
+        "X-Shopify-Access-Token": SHOPIFY_ACCESS_TOKEN,
+        "User-Agent": "CoogeeRunClub/1.0",
+        "Accept": "application/json",
     }
-    if (res?.data?.TotalRuns?.[0]?.RunTotal) {
-      return parseInt(res.data.TotalRuns[0].RunTotal, 10) || 0;
-    }
-    return 0;
-  } catch (e) {
-    return 0;
-  }
-}
+    resp = std_requests.post(
+        GRAPHQL_URL,
+        json={"query": query, "variables": variables or {}},
+        headers=headers,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if "errors" in payload:
+        raise RuntimeError(f"Shopify GraphQL errors: {payload['errors']}")
+    return payload["data"]
 
-async function getLastRunDate(token, athleteId) {
-  try {
-    const res = await parkrunGet('/v1/results', token, {
-      athleteId: String(athleteId),
-      limit: '1',
-      offset: '0',
-    });
-    const result = res?.data?.Results?.[0];
-    if (!result) return null;
-    const raw = result.EventDate;
-    if (!raw) return null;
-    const match = raw.match(/(\d{4})-(\d{2})-(\d{2})/);
-    if (match) return `${match[1]}-${match[2]}-${match[3]}`;
-    const match2 = raw.match(/(\d{2})\/(\d{2})\/(\d{4})/);
-    if (match2) return `${match2[3]}-${match2[2]}-${match2[1]}`;
-    return raw.substring(0, 10);
-  } catch (e) {
-    return null;
-  }
-}
 
-function graphqlRequest(query, variables = {}) {
-  return new Promise((resolve, reject) => {
-    const body = JSON.stringify({ query, variables });
-    const url = new URL(GRAPHQL_URL);
-    const options = {
-      hostname: url.hostname,
-      path: url.pathname,
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Content-Length': Buffer.byteLength(body),
-        'X-Shopify-Access-Token': SHOPIFY_ACCESS_TOKEN,
-        'User-Agent': 'CoogeeRunClub/1.0',
-        'Accept': 'application/json',
-      },
-      rejectUnauthorized: false,
-    };
-    const req = https.request(options, res => {
-      let data = '';
-      res.on('data', chunk => (data += chunk));
-      res.on('end', () => {
-        if (res.statusCode !== 200) {
-          reject(new Error(`Shopify returned HTTP ${res.statusCode}: ${data.substring(0, 200)}`));
-          return;
-        }
-        try {
-          const json = JSON.parse(data);
-          if (json.errors) reject(new Error(JSON.stringify(json.errors)));
-          else resolve(json.data);
-        } catch (e) { reject(e); }
-      });
-    });
-    req.on('error', reject);
-    req.write(body);
-    req.end();
-  });
-}
+def fetch_all_signups() -> dict[str, str]:
+    barcodes: dict[str, str] = {}
+    cursor = None
+    has_next = True
 
-async function fetchAllSignups() {
-  const barcodes = new Map();
-  let cursor = null;
-  let hasNext = true;
-  while (hasNext) {
-    const afterClause = cursor ? `, after: "${cursor}"` : '';
-    const query = `{
-      metaobjects(type: "parkrun_signup", first: 50${afterClause}) {
-        edges {
-          node { handle fields { key value } }
-          cursor
-        }
-        pageInfo { hasNextPage }
-      }
-    }`;
-    const data = await graphqlRequest(query);
-    const edges = data.metaobjects.edges;
-    for (const edge of edges) {
-      const fields = {};
-      for (const f of edge.node.fields) fields[f.key] = f.value;
-      const barcode = fields.barcode || fields.parkrun_barcode;
-      const name = fields.name || fields.member_name || fields.first_name || '';
-      if (barcode) barcodes.set(barcode, name);
-      cursor = edge.cursor;
-    }
-    hasNext = data.metaobjects.pageInfo.hasNextPage;
-  }
-  console.log(`Found ${barcodes.size} unique barcodes from parkrun_signup metaobjects`);
-  return barcodes;
-}
+    while has_next:
+        after_clause = f', after: "{cursor}"' if cursor else ""
+        query = f"""{{
+          metaobjects(type: "parkrun_signup", first: 50{after_clause}) {{
+            edges {{
+              node {{ handle fields {{ key value }} }}
+              cursor
+            }}
+            pageInfo {{ hasNextPage }}
+          }}
+        }}"""
+        data = graphql_request(query)
+        edges = data["metaobjects"]["edges"]
 
-async function upsertMilestone(barcode, name, runCount, volunteerCount, lastRunDate) {
-  const handle = `milestone-${barcode.toLowerCase()}`;
-  const now = new Date().toISOString().split('T')[0];
-  const checkQuery = `{
-    metaobjectByHandle(handle: { type: "parkrun_milestones", handle: "${handle}" }) { id }
-  }`;
-  const existing = await graphqlRequest(checkQuery);
-  const fields = [
-    { key: 'member_name', value: name },
-    { key: 'parkrun_barcode', value: barcode },
-    { key: 'run_count', value: String(runCount) },
-    { key: 'volunteer_count', value: String(volunteerCount) },
-    { key: 'last_updated', value: now },
-  ];
-  if (lastRunDate) fields.push({ key: 'last_run_date', value: lastRunDate });
+        for edge in edges:
+            fields = {f["key"]: f["value"] for f in edge["node"]["fields"]}
+            barcode = fields.get("barcode") or fields.get("parkrun_barcode")
+            name = (
+                fields.get("name")
+                or fields.get("member_name")
+                or fields.get("first_name")
+                or ""
+            )
+            if barcode:
+                barcodes[barcode.strip()] = name.strip()
+            cursor = edge["cursor"]
 
-  if (existing.metaobjectByHandle) {
-    const mutation = `mutation UpdateMilestone($id: ID!, $fields: [MetaobjectFieldInput!]!) {
-      metaobjectUpdate(id: $id, metaobject: { fields: $fields }) {
-        metaobject { handle } userErrors { field message }
-      }
-    }`;
-    const result = await graphqlRequest(mutation, { id: existing.metaobjectByHandle.id, fields });
-    const errors = result.metaobjectUpdate?.userErrors || [];
-    if (errors.length > 0) console.error(`  Update errors for ${barcode}:`, JSON.stringify(errors));
-  } else {
-    const mutation = `mutation CreateMilestone($handle: String!, $fields: [MetaobjectFieldInput!]!) {
-      metaobjectCreate(metaobject: { type: "parkrun_milestones", handle: $handle, fields: $fields }) {
-        metaobject { handle } userErrors { field message }
-      }
-    }`;
-    const result = await graphqlRequest(mutation, { handle, fields });
-    const errors = result.metaobjectCreate?.userErrors || [];
-    if (errors.length > 0) console.error(`  Create errors for ${barcode}:`, JSON.stringify(errors));
-  }
-}
+        has_next = data["metaobjects"]["pageInfo"]["hasNextPage"]
 
-function getApproachingMilestones(name, barcode, runCount, volunteerCount) {
-  const alerts = [];
-  for (const m of RUN_MILESTONES) {
-    const diff = m - runCount;
-    if (diff > 0 && diff <= 5) alerts.push(`${name} (${barcode}): ${diff} run(s) away from ${m} milestone`);
-  }
-  for (const m of VOLUNTEER_MILESTONES) {
-    const diff = m - volunteerCount;
-    if (diff > 0 && diff <= 5) alerts.push(`${name} (${barcode}): ${diff} volunteer(s) away from ${m} milestone`);
-  }
-  return alerts;
-}
+    print(f"Found {len(barcodes)} unique barcodes from parkrun_signup metaobjects")
+    return barcodes
 
-async function main() {
-  console.log('=== Parkrun Milestone Scraper (API Version) ===');
-  console.log(`Store: ${SHOPIFY_STORE} | Shopify Token: ${SHOPIFY_ACCESS_TOKEN ? 'set' : 'MISSING'}`);
-  console.log(`parkrun User: ${PARKRUN_USER || 'MISSING'}`);
-  console.log(`Started: ${new Date().toISOString()}\n`);
 
-  const token = await parkrunAuth();
-  const signups = await fetchAllSignups();
+def parse_athlete_stats(html: str) -> tuple[int, int, str | None]:
+    soup = BeautifulSoup(html, "html.parser")
+    text = soup.get_text(" ", strip=True)
 
-  const alerts = [];
-  let memberCount = 0;
-  let updatedCount = 0;
-  let failedCount = 0;
-  let volunteerEndpointWorks = null;
+    # 1. Total runs (e.g., "142 parkruns total")
+    runs_match = re.search(r"(\d+)\s+parkruns?\s+total", text, re.IGNORECASE)
+    run_count = int(runs_match.group(1)) if runs_match else 0
 
-  for (const [barcode, name] of signups) {
-    memberCount++;
-    const numericId = barcode.replace(/^A/i, '');
+    # 2. Volunteer credits
+    vol_count = 0
+    vol_heading = soup.find(["h2", "h3"], string=re.compile(r"Volunteer", re.I))
+    if vol_heading:
+        vol_table = vol_heading.find_next("table")
+        if vol_table:
+            # Look for "Total Credits" row or the last integer in the volunteer summary table
+            total_row = vol_table.find(string=re.compile(r"Total\s+Credits", re.I))
+            if total_row and total_row.parent:
+                nums = re.findall(r"\d+", total_row.parent.parent.get_text(" "))
+                if nums:
+                    vol_count = int(nums[-1])
+            if vol_count == 0:
+                nums = re.findall(r"\b\d+\b", vol_table.get_text(" "))
+                if nums:
+                    vol_count = int(nums[-1])
 
-    if (memberCount > 1) await sleep(500);
+    # 3. Most recent run date (DD/MM/YYYY -> YYYY-MM-DD)
+    last_run_date = None
+    first_table = soup.find("table")
+    if first_table:
+        date_match = re.search(r"\b(\d{2})/(\d{2})/(\d{4})\b", first_table.get_text(" "))
+        if date_match:
+            day, month, year = date_match.groups()
+            last_run_date = f"{year}-{month}-{day}"
 
-    console.log(`[${memberCount}/${signups.size}] ${name || barcode}...`);
+    return run_count, vol_count, last_run_date
 
-    const runCount = await getRunCount(token, numericId);
 
-    let volunteerCount = 0;
-    if (volunteerEndpointWorks !== false) {
-      volunteerCount = await getVolunteerCount(token, numericId);
-      if (memberCount === 1 && volunteerCount === 0) {
-        console.log('  Note: volunteer endpoint returned 0, will continue trying for other members');
-      }
-      if (volunteerCount > 0 && volunteerEndpointWorks === null) {
-        volunteerEndpointWorks = true;
-        console.log('  Volunteer count endpoint confirmed working');
-      }
-    }
+def fetch_parkrun_profile(
+    session: cffi_requests.Session, barcode: str
+) -> tuple[int, int, str | None] | None:
+    numeric_id = re.sub(r"\D", "", barcode)
+    if not numeric_id:
+        return None
 
-    let lastRunDate = null;
-    if (runCount > 0) {
-      lastRunDate = await getLastRunDate(token, numericId);
-    }
+    url = PARKRUN_BASE_URL.format(numeric_id)
+    for attempt in range(1, 4):
+        try:
+            resp = session.get(url, timeout=25)
+            if resp.status_code == 200:
+                return parse_athlete_stats(resp.text)
+            if resp.status_code == 404:
+                print(f"  [{barcode}] Not found (404)")
+                return None
+            if resp.status_code in (403, 429):
+                wait_sec = 45 * attempt
+                print(f"  [{barcode}] Rate-limited ({resp.status_code}), backing off {wait_sec}s...")
+                time.sleep(wait_sec)
+            else:
+                print(f"  [{barcode}] Unexpected HTTP {resp.status_code}")
+                return None
+        except Exception as exc:
+            print(f"  [{barcode}] Attempt {attempt} error: {exc}")
+            time.sleep(10 * attempt)
 
-    console.log(`  Runs: ${runCount}, Volunteers: ${volunteerCount}, Last Run: ${lastRunDate || 'N/A'}`);
+    return None
 
-    if (runCount === 0 && volunteerCount === 0) {
-      console.log('  Both counts 0 — skipping upsert to protect existing data');
-      failedCount++;
-      continue;
-    }
 
-    try {
-      await upsertMilestone(barcode, name, runCount, volunteerCount, lastRunDate);
-      alerts.push(...getApproachingMilestones(name, barcode, runCount, volunteerCount));
-      updatedCount++;
-    } catch (e) {
-      console.error(`  Upsert failed for ${barcode}: ${e.message}`);
-      failedCount++;
-    }
-  }
+def upsert_milestone(
+    barcode: str, name: str, run_count: int, volunteer_count: int, last_run_date: str | None
+) -> None:
+    handle = f"milestone-{barcode.lower()}"
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-  console.log(`\n=== Results ===`);
-  console.log(`Processed: ${memberCount} | Updated: ${updatedCount} | Skipped/Failed: ${failedCount}`);
-  if (volunteerEndpointWorks === null) {
-    console.log('Note: Volunteer count endpoint was not confirmed working. Counts may be 0.');
-  }
+    check_query = f"""{{
+      metaobjectByHandle(handle: {{ type: "parkrun_milestones", handle: "{handle}" }}) {{ id }}
+    }}"""
+    existing = graphql_request(check_query)
 
-  console.log('\n=== Approaching Milestones ===');
-  if (alerts.length === 0) console.log('No members approaching milestones.');
-  else for (const a of alerts) console.log(`  ${a}`);
+    fields = [
+        {"key": "member_name", "value": name},
+        {"key": "parkrun_barcode", "value": barcode},
+        {"key": "run_count", "value": str(run_count)},
+        {"key": "volunteer_count", "value": str(volunteer_count)},
+        {"key": "last_updated", "value": now},
+    ]
+    if last_run_date:
+        fields.append({"key": "last_run_date", "value": last_run_date})
 
-  console.log(`\nCompleted: ${new Date().toISOString()}`);
-}
+    if existing.get("metaobjectByHandle"):
+        mutation = """mutation UpdateMilestone($id: ID!, $fields: [MetaobjectFieldInput!]!) {
+          metaobjectUpdate(id: $id, metaobject: { fields: $fields }) {
+            metaobject { handle } userErrors { field message }
+          }
+        }"""
+        res = graphql_request(
+            mutation, {"id": existing["metaobjectByHandle"]["id"], "fields": fields}
+        )
+        errors = res.get("metaobjectUpdate", {}).get("userErrors", [])
+    else:
+        mutation = """mutation CreateMilestone($handle: String!, $fields: [MetaobjectFieldInput!]!) {
+          metaobjectCreate(metaobject: { type: "parkrun_milestones", handle: $handle, fields: $fields }) {
+            metaobject { handle } userErrors { field message }
+          }
+        }"""
+        res = graphql_request(mutation, {"handle": handle, "fields": fields})
+        errors = res.get("metaobjectCreate", {}).get("userErrors", [])
 
-main().catch(err => {
-  console.error('Fatal error:', err);
-  process.exit(1);
-});
+    if errors:
+        print(f"  Shopify errors for {barcode}: {errors}")
+
+
+def main() -> None:
+    signups = fetch_all_signups()
+    items = list(signups.items())
+
+    with cffi_requests.Session(impersonate="chrome124") as session:
+        for idx, (barcode, name) in enumerate(items, start=1):
+            stats = fetch_parkrun_profile(session, barcode)
+            if stats is not None:
+                run_count, vol_count, last_run_date = stats
+                upsert_milestone(barcode, name, run_count, vol_count, last_run_date)
+                print(
+                    f"[{idx}/{len(items)}] {barcode} ({name}): "
+                    f"{run_count} runs, {vol_count} vols, last={last_run_date}"
+                )
+
+            # Slow, polite pacing (~6–10s per member = ~70–85 mins for 550 members)
+            time.sleep(random.uniform(6.0, 10.0))
+
+            # Extra 30-second breather every 75 requests
+            if idx % 75 == 0:
+                print("Taking a 30s breather...")
+                time.sleep(30)
+
+
+if __name__ == "__main__":
+    main()
