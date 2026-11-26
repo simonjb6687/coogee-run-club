@@ -9,8 +9,8 @@ from curl_cffi import requests as cffi_requests
 
 SHOPIFY_ACCESS_TOKEN = os.environ["SHOPIFY_ACCESS_TOKEN"].strip()
 SHOPIFY_STORE = "coogee-run-club"
-GRAPHQL_URL = f"https://{SHOPIFY_STORE}://"
-PARKRUN_BASE_URL = "https://parkrun.com.au{}/"
+GRAPHQL_URL = "https://" + SHOPIFY_STORE + ".myshopify.com" + "/admin/api/2026-07/graphql.json"
+PARKRUN_BASE_URL = "https://" + "://parkrun.com.au" + "/parkrunner/{}/"
 
 
 def graphql_request(query: str, variables: dict | None = None) -> dict:
