@@ -3,13 +3,14 @@ import random
 import re
 import time
 from datetime import datetime, timezone
-import requests as std_requests
 from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
-SHOPIFY_ACCESS_TOKEN = os.environ["SHOPIFY_ACCESS_TOKEN"]
-SHOPIFY_STORE = os.environ.get("SHOPIFY_STORE", "coogee-run-club")
-GRAPHQL_URL = f"https://{SHOPIFY_STORE}.myshopify.com/admin/api/2026-07/graphql.json"
+SHOPIFY_ACCESS_TOKEN = os.environ["SHOPIFY_ACCESS_TOKEN"].strip()
+# Strips accidental https:// or .myshopify.com if present in the secret
+RAW_STORE = os.environ.get("SHOPIFY_STORE", "coogee-run-club").strip()
+SHOPIFY_STORE = re.sub(r"^https?://|\.myshopify\.com.*$", "", RAW_STORE)
+GRAPHQL_URL = f"https://{SHOPIFY_STORE}://"
 PARKRUN_BASE_URL = "https://parkrun.com.au{}/"
 
 
@@ -20,10 +21,11 @@ def graphql_request(query: str, variables: dict | None = None) -> dict:
         "User-Agent": "CoogeeRunClub/1.0",
         "Accept": "application/json",
     }
-    resp = std_requests.post(
+    resp = cffi_requests.post(
         GRAPHQL_URL,
         json={"query": query, "variables": variables or {}},
         headers=headers,
+        impersonate="chrome124",
         timeout=30,
     )
     resp.raise_for_status()
@@ -31,6 +33,7 @@ def graphql_request(query: str, variables: dict | None = None) -> dict:
     if "errors" in payload:
         raise RuntimeError(f"Shopify GraphQL errors: {payload['errors']}")
     return payload["data"]
+
 
 
 def fetch_all_signups() -> dict[str, str]:
