@@ -1,16 +1,38 @@
+import json
 import os
 import random
 import re
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
-
 
 SHOPIFY_ACCESS_TOKEN = os.environ["SHOPIFY_ACCESS_TOKEN"].strip()
 SHOPIFY_STORE = "coogee-run-club"
 GRAPHQL_URL = "https://" + SHOPIFY_STORE + ".myshopify.com" + "/admin/api/2026-07/graphql.json"
 PARKRUN_BASE_URL = "https://www." + "parkrun.com.au" + "/parkrunner/{}/"
+
+CHECKPOINT_FILE = Path("checkpoint.json")
+MAX_RUNTIME_SECONDS = 160 * 60  # Stop cleanly at 2h 40m (before 3h GitHub limit)
+
+
+def load_checkpoint() -> set[str]:
+    if CHECKPOINT_FILE.exists():
+        try:
+            data = json.loads(CHECKPOINT_FILE.read_text(encoding="utf-8"))
+            return set(data.get("completed", []))
+        except Exception:
+            pass
+    return set()
+
+
+def save_checkpoint(completed: set[str], finished_cycle: bool = False) -> None:
+    payload = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "completed": [] if finished_cycle else sorted(completed),
+    }
+    CHECKPOINT_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def graphql_request(query: str, variables: dict | None = None) -> dict:
@@ -76,8 +98,8 @@ def parse_athlete_stats(html: str) -> tuple[int, int, str | None]:
     soup = BeautifulSoup(html, "html.parser")
     text = soup.get_text(" ", strip=True)
 
-    # 1. Total runs (e.g., "142 parkruns total")
-    runs_match = re.search(r"(\d+)\s+parkruns?\s+total", text, re.IGNORECASE)
+    # 1. Total runs (handles "142 parkruns total" or "142 finishes")
+    runs_match = re.search(r"(\d+)\s+(?:parkruns?\s+total|finishes)", text, re.IGNORECASE)
     run_count = int(runs_match.group(1)) if runs_match else 0
 
     # 2. Volunteer credits
@@ -123,7 +145,7 @@ def fetch_parkrun_profile(
                 return parse_athlete_stats(resp.text)
             if resp.status_code == 404:
                 print(f"  [{barcode}] Not found (404)", flush=True)
-                return None
+                return (0, 0, None)
             if resp.status_code in (403, 429):
                 wait_sec = 45 * attempt
                 print(f"  [{barcode}] Rate-limited ({resp.status_code}), backing off {wait_sec}s...", flush=True)
@@ -138,16 +160,29 @@ def fetch_parkrun_profile(
     return None
 
 
+def find_existing_milestone_id(barcode: str) -> tuple[str | None, str]:
+    clean = barcode.strip().lower()
+    numeric_only = re.sub(r"\D", "", clean)
+    candidates = [f"milestone-{clean}"]
+    if numeric_only and f"milestone-{numeric_only}" not in candidates:
+        candidates.append(f"milestone-{numeric_only}")
+
+    for handle in candidates:
+        query = f"""{{
+          metaobjectByHandle(handle: {{ type: "parkrun_milestones", handle: "{handle}" }}) {{ id }}
+        }}"""
+        res = graphql_request(query)
+        if res.get("metaobjectByHandle"):
+            return res["metaobjectByHandle"]["id"], handle
+
+    return None, candidates[0]
+
+
 def upsert_milestone(
     barcode: str, name: str, run_count: int, volunteer_count: int, last_run_date: str | None
-) -> None:
-    handle = f"milestone-{barcode.lower()}"
+) -> str:
+    existing_id, handle = find_existing_milestone_id(barcode)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-
-    check_query = f"""{{
-      metaobjectByHandle(handle: {{ type: "parkrun_milestones", handle: "{handle}" }}) {{ id }}
-    }}"""
-    existing = graphql_request(check_query)
 
     fields = [
         {"key": "member_name", "value": name},
@@ -159,16 +194,15 @@ def upsert_milestone(
     if last_run_date:
         fields.append({"key": "last_run_date", "value": last_run_date})
 
-    if existing.get("metaobjectByHandle"):
+    if existing_id:
         mutation = """mutation UpdateMilestone($id: ID!, $fields: [MetaobjectFieldInput!]!) {
           metaobjectUpdate(id: $id, metaobject: { fields: $fields }) {
             metaobject { handle } userErrors { field message }
           }
         }"""
-        res = graphql_request(
-            mutation, {"id": existing["metaobjectByHandle"]["id"], "fields": fields}
-        )
+        res = graphql_request(mutation, {"id": existing_id, "fields": fields})
         errors = res.get("metaobjectUpdate", {}).get("userErrors", [])
+        action = "UPDATED"
     else:
         mutation = """mutation CreateMilestone($handle: String!, $fields: [MetaobjectFieldInput!]!) {
           metaobjectCreate(metaobject: { type: "parkrun_milestones", handle: $handle, fields: $fields }) {
@@ -177,34 +211,57 @@ def upsert_milestone(
         }"""
         res = graphql_request(mutation, {"handle": handle, "fields": fields})
         errors = res.get("metaobjectCreate", {}).get("userErrors", [])
+        action = "CREATED"
 
     if errors:
-        print(f"  Shopify errors for {barcode}: {errors}", flush=True)
+        print(f"  Shopify errors for {barcode} ({handle}): {errors}", flush=True)
+        return "ERROR"
+    return f"{action} ({handle})"
 
 
 def main() -> None:
-    # --- TEMPORARY 2-BARCODE DIAGNOSTIC TEST ---
-    test_members = [
-        ("A10503901", "Test Runner 1"),
-        ("A3559073", "Test Runner 2"),
-    ]
+    start_time = time.monotonic()
+    signups = fetch_all_signups()
+    completed = load_checkpoint()
+
+    remaining = [(b, n) for b, n in signups.items() if b not in completed]
+    print(f"Already completed: {len(completed)} | Remaining this cycle: {len(remaining)}", flush=True)
+
+    if not remaining:
+        print("All barcodes already completed! Resetting checkpoint for next cycle.", flush=True)
+        save_checkpoint(set(), finished_cycle=True)
+        return
 
     with cffi_requests.Session(impersonate="chrome124") as session:
-        for barcode, name in test_members:
-            numeric_id = re.sub(r"\D", "", barcode)
-            url = PARKRUN_BASE_URL.format(numeric_id)
-            resp = session.get(url, timeout=25)
-            print(f"[{barcode}] URL: {url}", flush=True)
-            print(f"[{barcode}] HTTP Status: {resp.status_code}", flush=True)
-            print(f"[{barcode}] Page snippet: {resp.text[:300]!r}", flush=True)
-
-            if resp.status_code == 200:
-                run_count, vol_count, last_run_date = parse_athlete_stats(resp.text)
+        for idx, (barcode, name) in enumerate(remaining, start=1):
+            if time.monotonic() - start_time >= MAX_RUNTIME_SECONDS:
                 print(
-                    f"[{barcode}] Parsed -> runs={run_count}, vols={vol_count}, last={last_run_date}",
+                    f"Reached 2h 40m limit ({len(completed)}/{len(signups)} done). Saving checkpoint.",
+                    flush=True,
+                )
+                save_checkpoint(completed, finished_cycle=False)
+                return
+
+            stats = fetch_parkrun_profile(session, barcode)
+            if stats is not None:
+                run_count, vol_count, last_run_date = stats
+                if run_count > 0 or vol_count > 0 or last_run_date is not None:
+                    result_status = upsert_milestone(barcode, name, run_count, vol_count, last_run_date)
+                else:
+                    result_status = "SKIPPED (parsed 0s)"
+                completed.add(barcode)
+                print(
+                    f"[{len(completed)}/{len(signups)}] {barcode} ({name}): "
+                    f"{run_count} runs, {vol_count} vols, last={last_run_date} -> {result_status}",
                     flush=True,
                 )
 
+            if idx % 25 == 0:
+                save_checkpoint(completed, finished_cycle=False)
 
-if __name__ == "__main__":
-    main()
+            time.sleep(random.uniform(4.5, 7.5))
+
+            if idx % 75 == 0:
+                print("Taking a 25s breather...", flush=True)
+                time.sleep(25)
+
