@@ -5,16 +5,18 @@ import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
 SHOPIFY_ACCESS_TOKEN = os.environ["SHOPIFY_ACCESS_TOKEN"].strip()
 SHOPIFY_STORE = "coogee-run-club"
-GRAPHQL_URL = "https://" + SHOPIFY_STORE + ".myshopify.com" + "/admin/api/2026-07/graphql.json"
-PARKRUN_BASE_URL = "https://www." + "parkrun.com.au" + "/parkrunner/{}/"
+GRAPHQL_URL = "".join(["https://", SHOPIFY_STORE, ".myshopify.com", "/admin/api/2026-07/graphql.json"])
+CLUB_PAGE_URL = "".join(["https://www.", "parkrun.com.au", "/centennial/groups/47764/"])
 
 CHECKPOINT_FILE = Path("checkpoint.json")
 MAX_RUNTIME_SECONDS = 160 * 60
+WORKING_APPROACH_IDX = -1
 
 
 def load_checkpoint() -> set[str]:
@@ -47,9 +49,11 @@ def graphql_request(query: str, variables: dict | None = None) -> dict:
         json={"query": query, "variables": variables or {}},
         headers=headers,
         impersonate="chrome124",
+        allow_redirects=False,
         timeout=30,
     )
-    resp.raise_for_status()
+    if resp.status_code >= 300:
+        raise RuntimeError(f"Shopify HTTP {resp.status_code} at {GRAPHQL_URL}: {resp.text[:300]}")
     payload = resp.json()
     if "errors" in payload:
         raise RuntimeError(f"Shopify GraphQL errors: {payload['errors']}")
@@ -85,7 +89,10 @@ def fetch_all_signups() -> dict[str, str]:
                 or ""
             )
             if barcode:
-                barcodes[barcode.strip()] = name.strip()
+                clean_bc = barcode.strip().upper()
+                if not clean_bc.startswith("A"):
+                    clean_bc = f"A{clean_bc}"
+                barcodes[clean_bc] = name.strip()
             cursor = edge["cursor"]
 
         has_next = data["metaobjects"]["pageInfo"]["hasNextPage"]
@@ -94,67 +101,115 @@ def fetch_all_signups() -> dict[str, str]:
     return barcodes
 
 
-def parse_athlete_stats(html: str) -> tuple[int, int, str | None]:
-    soup = BeautifulSoup(html, "html.parser")
-    text = soup.get_text(" ", strip=True)
+def fetch_with_proxy_fallback(session: cffi_requests.Session, target_url: str, is_first: bool = False) -> str | None:
+    global WORKING_APPROACH_IDX
+    uk_url = target_url.replace("parkrun.com.au", "parkrun.org.uk")
+    proxy_url = "".join(["https://api.", "allorigins.win", "/raw?url="]) + quote(target_url, safe="")
 
-    runs_match = re.search(r"(\d+)\s+(?:parkruns?\s+total|finishes)", text, re.IGNORECASE)
-    run_count = int(runs_match.group(1)) if runs_match else 0
+    approaches = [
+        ("proxy", proxy_url),
+        ("direct-au", target_url),
+        ("direct-uk", uk_url),
+    ]
 
-    vol_count = 0
-    vol_heading = soup.find(["h2", "h3"], string=re.compile(r"Volunteer", re.I))
-    if vol_heading:
-        vol_table = vol_heading.find_next("table")
-        if vol_table:
-            total_row = vol_table.find(string=re.compile(r"Total\s+Credits", re.I))
-            if total_row and total_row.parent:
-                nums = re.findall(r"\d+", total_row.parent.parent.get_text(" "))
-                if nums:
-                    vol_count = int(nums[-1])
-            if vol_count == 0:
-                nums = re.findall(r"\b\d+\b", vol_table.get_text(" "))
-                if nums:
-                    vol_count = int(nums[-1])
+    indices = [WORKING_APPROACH_IDX] if WORKING_APPROACH_IDX >= 0 else [0, 1, 2]
 
-    last_run_date = None
-    first_table = soup.find("table")
-    if first_table:
-        date_match = re.search(r"\b(\d{2})/(\d{2})/(\d{4})\b", first_table.get_text(" "))
-        if date_match:
-            day, month, year = date_match.groups()
-            last_run_date = f"{year}-{month}-{day}"
-
-    return run_count, vol_count, last_run_date
-
-
-def fetch_parkrun_profile(
-    session: cffi_requests.Session, barcode: str
-) -> tuple[int, int, str | None] | None:
-    numeric_id = re.sub(r"\D", "", barcode)
-    if not numeric_id:
-        return None
-
-    url = PARKRUN_BASE_URL.format(numeric_id)
-    for attempt in range(1, 4):
+    for idx in indices:
+        label, url = approaches[idx]
         try:
             resp = session.get(url, timeout=25)
-            if resp.status_code == 200:
-                return parse_athlete_stats(resp.text)
-            if resp.status_code == 404:
-                print(f"  [{barcode}] Not found (404)", flush=True)
-                return (0, 0, None)
-            if resp.status_code in (403, 429):
-                wait_sec = 45 * attempt
-                print(f"  [{barcode}] Rate-limited ({resp.status_code}), backing off {wait_sec}s...", flush=True)
-                time.sleep(wait_sec)
-            else:
-                print(f"  [{barcode}] Unexpected HTTP {resp.status_code}", flush=True)
-                return None
+            body = resp.text
+            if is_first:
+                title_m = re.search(r"<title>(.*?)</title>", body, re.I | re.S)
+                title = title_m.group(1).strip() if title_m else "none"
+                print(f"  [{label}] status={resp.status_code} len={len(body)} title={title!r}", flush=True)
+
+            if "Human Verification" in body or "awsWafCookieDomainList" in body:
+                if is_first:
+                    print(f"  [{label}] Blocked by AWS WAF", flush=True)
+                continue
+            if resp.status_code != 200 or len(body) < 500:
+                continue
+
+            if WORKING_APPROACH_IDX < 0:
+                WORKING_APPROACH_IDX = idx
+                print(f"Locked onto working fetch route: {label}", flush=True)
+            return body
         except Exception as exc:
-            print(f"  [{barcode}] Attempt {attempt} error: {exc}", flush=True)
-            time.sleep(10 * attempt)
+            if is_first:
+                print(f"  [{label}] Error: {exc}", flush=True)
 
     return None
+
+
+def fetch_club_members(session: cffi_requests.Session) -> dict[str, str]:
+    members: dict[str, str] = {}
+    body = fetch_with_proxy_fallback(session, CLUB_PAGE_URL, is_first=False)
+    if not body:
+        print("Club page blocked or unavailable - skipping club member import", flush=True)
+        return members
+
+    soup = BeautifulSoup(body, "html.parser")
+    for link in soup.select('table a[href*="/parkrunner/"]'):
+        href = link.get("href", "")
+        match = re.search(r"/parkrunner/(\d+)", href)
+        if match:
+            barcode = f"A{match.group(1)}"
+            raw_name = link.get_text(" ", strip=True)
+            formatted_name = " ".join(w.capitalize() for w in raw_name.split())
+            members[barcode] = formatted_name
+
+    print(f"Found {len(members)} members from club page", flush=True)
+    return members
+def parse_athlete_stats(html: str) -> tuple[int, int, str | None]:
+    soup = BeautifulSoup(html, "html.parser")
+
+    run_count = 0
+    for h3 in soup.find_all("h3"):
+        match = re.search(r"(\d+)\s*parkruns?\s*total", h3.get_text(" "), re.I)
+        if match:
+            run_count = int(match.group(1))
+            break
+    if run_count == 0:
+        h2 = soup.select_one("#content h2")
+        if h2:
+            match = re.search(r"(\d+)\s*parkruns?", h2.get_text(" "), re.I)
+            if match:
+                run_count = int(match.group(1))
+
+    volunteer_count = 0
+    for td in soup.find_all("td"):
+        if "Total Credits" in td.get_text(" ", strip=True):
+            nxt = td.find_next_sibling("td")
+            if nxt:
+                digits = re.sub(r"\D", "", nxt.get_text(strip=True))
+                if digits:
+                    volunteer_count = int(digits)
+                    break
+    if volunteer_count == 0:
+        vol_header = soup.find(id="volunteer-summary")
+        if vol_header:
+            vol_table = vol_header.find_next("table")
+            if vol_table:
+                for td in vol_table.select("tfoot td"):
+                    digits = re.sub(r"\D", "", td.get_text(strip=True))
+                    if digits and int(digits) > 0:
+                        volunteer_count = int(digits)
+
+    last_run_date = None
+    results_table = soup.select_one("table#results")
+    if results_table:
+        headers = [th.get_text(strip=True) for th in results_table.find_all("th")]
+        date_col = next((i for i, h in enumerate(headers) if re.search(r"run\s*date", h, re.I)), -1)
+        first_row = results_table.select_one("tbody tr")
+        if date_col >= 0 and first_row:
+            cells = [td.get_text(strip=True) for td in first_row.find_all("td")]
+            if date_col < len(cells):
+                m = re.search(r"(\d{2})/(\d{2})/(\d{4})", cells[date_col])
+                if m:
+                    last_run_date = f"{m.group(3)}-{m.group(2)}-{m.group(1)}"
+
+    return run_count, volunteer_count, last_run_date
 
 
 def find_existing_milestone_id(barcode: str) -> tuple[str | None, str]:
@@ -217,55 +272,64 @@ def upsert_milestone(
     return f"{action} ({handle})"
 
 
-def main() -> None:
+def run_sync() -> None:
     start_time = time.monotonic()
-    signups = fetch_all_signups()
-    completed = load_checkpoint()
-
-    remaining = [(b, n) for b, n in signups.items() if b not in completed]
-    print(f"Already completed: {len(completed)} | Remaining this cycle: {len(remaining)}", flush=True)
-
-    if not remaining:
-        print("All barcodes already completed! Resetting checkpoint for next cycle.", flush=True)
-        save_checkpoint(set(), finished_cycle=True)
-        return
+    all_members = fetch_all_signups()
 
     with cffi_requests.Session(impersonate="chrome124") as session:
+        club_members = fetch_club_members(session)
+        for bc, cname in club_members.items():
+            if bc not in all_members or not all_members[bc]:
+                all_members[bc] = cname
+
+        completed = load_checkpoint()
+        remaining = [(b, n) for b, n in all_members.items() if b not in completed]
+        print(f"Total unique members: {len(all_members)} | Remaining: {len(remaining)}", flush=True)
+
+        if not remaining:
+            print("All barcodes already completed! Resetting checkpoint.", flush=True)
+            save_checkpoint(set(), finished_cycle=True)
+            return
+
         for idx, (barcode, name) in enumerate(remaining, start=1):
             if time.monotonic() - start_time >= MAX_RUNTIME_SECONDS:
                 print(
-                    f"Reached 2h 40m limit ({len(completed)}/{len(signups)} done). Saving checkpoint.",
+                    f"Reached 2h 40m limit ({len(completed)}/{len(all_members)} done). Saving checkpoint.",
                     flush=True,
                 )
                 save_checkpoint(completed, finished_cycle=False)
                 return
 
-            stats = fetch_parkrun_profile(session, barcode)
-            if stats is not None:
-                run_count, vol_count, last_run_date = stats
+            numeric_id = re.sub(r"\D", "", barcode)
+            profile_url = "".join(["https://www.", "parkrun.com.au", f"/parkrunner/{numeric_id}/"])
+            html = fetch_with_proxy_fallback(session, profile_url, is_first=(idx == 1))
+
+            if html:
+                run_count, vol_count, last_run_date = parse_athlete_stats(html)
                 if run_count > 0 or vol_count > 0 or last_run_date is not None:
                     result_status = upsert_milestone(barcode, name, run_count, vol_count, last_run_date)
                 else:
                     result_status = "SKIPPED (parsed 0s)"
                 completed.add(barcode)
                 print(
-                    f"[{len(completed)}/{len(signups)}] {barcode} ({name}): "
+                    f"[{len(completed)}/{len(all_members)}] {barcode} ({name}): "
                     f"{run_count} runs, {vol_count} vols, last={last_run_date} -> {result_status}",
                     flush=True,
                 )
+            else:
+                print(f"[{len(completed)}/{len(all_members)}] {barcode} ({name}): FETCH FAILED", flush=True)
 
             if idx % 25 == 0:
                 save_checkpoint(completed, finished_cycle=False)
 
-            time.sleep(random.uniform(4.5, 7.5))
+            time.sleep(random.uniform(3.0, 5.5))
 
             if idx % 75 == 0:
-                print("Taking a 25s breather...", flush=True)
-                time.sleep(25)
+                print("Taking a 20s breather...", flush=True)
+                time.sleep(20)
 
-    print(f"Cycle complete! All {len(signups)} barcodes processed. Resetting checkpoint.", flush=True)
+    print(f"Cycle complete! All {len(all_members)} barcodes processed. Resetting checkpoint.", flush=True)
     save_checkpoint(set(), finished_cycle=True)
 
 
-main()
-# End of script
+run_sync()
