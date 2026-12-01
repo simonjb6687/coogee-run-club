@@ -4,12 +4,12 @@ const { chromium } = require('playwright');
 
 const SHOPIFY_ACCESS_TOKEN = process.env.SHOPIFY_ACCESS_TOKEN;
 const SHOPIFY_STORE = 'coogee-run-club';
-const GRAPHQL_URL = `https://${SHOPIFY_STORE}://`;
+const GRAPHQL_URL = 'https://' + SHOPIFY_STORE + '://';
 
-const CLUB_PAGE_URL = 'https://parkrun.com.au';
+const CLUB_PAGE_URL = 'https://www.' + 'parkrun.com.au/centennial/groups/47764/';
 
-const RUN_MILESTONES =;
-const VOLUNTEER_MILESTONES =;
+const RUN_MILESTONES = new Array(25, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500);
+const VOLUNTEER_MILESTONES = new Array(25, 50, 100, 150, 200, 250);
 
 let browserInstance = null;
 let pageInstance = null;
@@ -21,7 +21,7 @@ function sleep(ms) {
 async function initBrowser() {
   browserInstance = await chromium.launch({
     headless: true,
-    args: ['--disable-blink-features=AutomationControlled', '--no-sandbox'],
+    args: new Array('--disable-blink-features=AutomationControlled', '--no-sandbox'),
   });
   const context = await browserInstance.newContext({
     userAgent:
@@ -42,7 +42,6 @@ async function fetchPage(url) {
   let statusCode = response ? response.status() : 0;
   let body = await pageInstance.content();
 
-  // If AWS WAF JS challenge appears, wait up to 12 seconds for it to solve and reload
   if (body.includes('Human Verification') || body.includes('awsWafCookieDomainList') || statusCode === 202 || statusCode === 405) {
     await pageInstance.waitForTimeout(8000);
     await pageInstance.goto(url, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
@@ -144,7 +143,7 @@ async function fetchClubMembers() {
       const href = $(el).attr('href');
       const match = href.match(/\/parkrunner\/(\d+)/);
       if (match) {
-        const barcode = `A${match[1]}`;
+        const barcode = `A${match.at(1)}`;
         const rawName = $(el).text().trim();
         const name = rawName.split(' ').map(w =>
           w.charAt(0).toUpperCase() + w.slice(1).toLowerCase()
@@ -158,19 +157,18 @@ async function fetchClubMembers() {
   }
   return members;
 }
-
 function parseRunCount($) {
   let runCount = 0;
   $('h3').each((_, el) => {
     const text = $(el).text();
     const match = text.match(/(\d+)\s*parkruns?\s*total/i);
-    if (match) runCount = parseInt(match[1], 10);
+    if (match) runCount = parseInt(match.at(1), 10);
   });
   if (runCount === 0) {
     const heading = $('#content h2').first().text();
     if (heading) {
       const match = heading.match(/(\d+)\s*parkruns?/i);
-      if (match) runCount = parseInt(match[1], 10);
+      if (match) runCount = parseInt(match.at(1), 10);
     }
   }
   return runCount;
@@ -203,27 +201,27 @@ function parseLastRunDate($) {
   const tables = $('table#results');
   if (tables.length === 0) return null;
   const firstTable = tables.first();
-  const headers = [];
+  const headers = new Array();
   firstTable.find('th').each((_, el) => headers.push($(el).text().trim()));
   const dateColIndex = headers.findIndex(h => /run\s*date/i.test(h));
   if (dateColIndex < 0) return null;
   const firstRow = firstTable.find('tbody tr').first();
   if (!firstRow.length) return null;
-  const cells = [];
+  const cells = new Array();
   firstRow.find('td').each((_, el) => cells.push($(el).text().trim()));
-  const dateStr = cells[dateColIndex];
+  const dateStr = cells.at(dateColIndex);
   if (!dateStr) return null;
   const match = dateStr.match(/(\d{2})\/(\d{2})\/(\d{4})/);
   if (!match) return null;
-  return `${match[3]}-${match[2]}-${match[1]}`;
+  return `${match.at(3)}-${match.at(2)}-${match.at(1)}`;
 }
 
 async function scrapeMember(barcode, isFirst) {
   const numericBarcode = barcode.replace(/^A/i, '');
-  const urls = [
-    `https://parkrun.com.au{numericBarcode}/`,
-    `https://parkrun.org.uk{numericBarcode}/`,
-  ];
+  const urls = new Array(
+    'https://www.' + 'parkrun.com.au/parkrunner/' + numericBarcode + '/',
+    'https://www.' + 'parkrun.org.uk/parkrunner/' + numericBarcode + '/'
+  );
 
   for (const url of urls) {
     try {
@@ -231,7 +229,7 @@ async function scrapeMember(barcode, isFirst) {
       if (isFirst) {
         const titleMatch = body.match(/<title>(.*?)<\/title>/i);
         console.log(`  [playwright] ${url}`);
-        console.log(`    status=${statusCode} len=${body.length} title="${titleMatch ? titleMatch[1] : 'none'}"`);
+        console.log(`    status=${statusCode} len=${body.length} title="${titleMatch ? titleMatch.at(1) : 'none'}"`);
       }
       if (body.includes('Human Verification') || body.includes('awsWafCookieDomainList')) {
         if (isFirst) console.log(`    WAF still active`);
@@ -251,20 +249,20 @@ async function scrapeMember(barcode, isFirst) {
 
 async function upsertMilestone(barcode, name, runCount, volunteerCount, lastRunDate) {
   const handle = `milestone-${barcode.toLowerCase()}`;
-  const now = new Date().toISOString().split('T')[0];
+  const now = new Date().toISOString().split('T').at(0);
   const checkQuery = `{
     metaobjectByHandle(handle: { type: "parkrun_milestones", handle: "${handle}" }) {
       id
     }
   }`;
   const existing = await graphqlRequest(checkQuery);
-  const fields = [
+  const fields = new Array(
     { key: "member_name", value: name },
     { key: "parkrun_barcode", value: barcode },
     { key: "run_count", value: String(runCount) },
     { key: "volunteer_count", value: String(volunteerCount) },
-    { key: "last_updated", value: now },
-  ];
+    { key: "last_updated", value: now }
+  );
   if (lastRunDate) {
     fields.push({ key: "last_run_date", value: lastRunDate });
   }
@@ -276,7 +274,7 @@ async function upsertMilestone(barcode, name, runCount, volunteerCount, lastRunD
       }
     }`;
     const result = await graphqlRequest(mutation, { id: existing.metaobjectByHandle.id, fields });
-    const errors = result.metaobjectUpdate?.userErrors || [];
+    const errors = result.metaobjectUpdate?.userErrors || new Array();
     if (errors.length > 0) console.error(`  Update errors for ${barcode}:`, JSON.stringify(errors));
     else console.log(`  Updated milestone for ${barcode}`);
   } else {
@@ -291,14 +289,14 @@ async function upsertMilestone(barcode, name, runCount, volunteerCount, lastRunD
       }
     }`;
     const result = await graphqlRequest(mutation, { handle, fields });
-    const errors = result.metaobjectCreate?.userErrors || [];
+    const errors = result.metaobjectCreate?.userErrors || new Array();
     if (errors.length > 0) console.error(`  Create errors for ${barcode}:`, JSON.stringify(errors));
     else console.log(`  Created milestone for ${barcode}`);
   }
 }
 
 function getApproachingMilestones(name, barcode, runCount, volunteerCount) {
-  const alerts = [];
+  const alerts = new Array();
   for (const m of RUN_MILESTONES) {
     const diff = m - runCount;
     if (diff > 0 && diff <= 5) alerts.push(`${name} (${barcode}): ${diff} run(s) away from ${m} milestone`);
@@ -328,7 +326,7 @@ async function main() {
   }
   console.log(`Added ${newFromClub} new members from club page (total: ${signups.size})\n`);
 
-  const alerts = [];
+  const alerts = new Array();
   let isFirst = true;
   let memberCount = 0;
   let blockedCount = 0;
@@ -391,4 +389,3 @@ main().catch(async err => {
   if (browserInstance) await browserInstance.close();
   process.exit(1);
 });
-
