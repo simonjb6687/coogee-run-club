@@ -14,14 +14,14 @@ GRAPHQL_URL = "https://" + SHOPIFY_STORE + ".myshopify.com" + "/admin/api/2026-0
 PARKRUN_BASE_URL = "https://www." + "parkrun.com.au" + "/parkrunner/{}/"
 
 CHECKPOINT_FILE = Path("checkpoint.json")
-MAX_RUNTIME_SECONDS = 160 * 60  # Stop cleanly at 2h 40m (before 3h GitHub limit)
+MAX_RUNTIME_SECONDS = 160 * 60
 
 
 def load_checkpoint() -> set[str]:
     if CHECKPOINT_FILE.exists():
         try:
             data = json.loads(CHECKPOINT_FILE.read_text(encoding="utf-8"))
-            return set(data.get("completed", []))
+            return set(data.get("completed", list()))
         except Exception:
             pass
     return set()
@@ -30,7 +30,7 @@ def load_checkpoint() -> set[str]:
 def save_checkpoint(completed: set[str], finished_cycle: bool = False) -> None:
     payload = {
         "updated_at": datetime.now(timezone.utc).isoformat(),
-        "completed": [] if finished_cycle else sorted(completed),
+        "completed": list() if finished_cycle else sorted(completed),
     }
     CHECKPOINT_FILE.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -98,11 +98,9 @@ def parse_athlete_stats(html: str) -> tuple[int, int, str | None]:
     soup = BeautifulSoup(html, "html.parser")
     text = soup.get_text(" ", strip=True)
 
-    # 1. Total runs (handles "142 parkruns total" or "142 finishes")
     runs_match = re.search(r"(\d+)\s+(?:parkruns?\s+total|finishes)", text, re.IGNORECASE)
     run_count = int(runs_match.group(1)) if runs_match else 0
 
-    # 2. Volunteer credits
     vol_count = 0
     vol_heading = soup.find(["h2", "h3"], string=re.compile(r"Volunteer", re.I))
     if vol_heading:
@@ -118,7 +116,6 @@ def parse_athlete_stats(html: str) -> tuple[int, int, str | None]:
                 if nums:
                     vol_count = int(nums[-1])
 
-    # 3. Most recent run date (DD/MM/YYYY -> YYYY-MM-DD)
     last_run_date = None
     first_table = soup.find("table")
     if first_table:
@@ -163,7 +160,8 @@ def fetch_parkrun_profile(
 def find_existing_milestone_id(barcode: str) -> tuple[str | None, str]:
     clean = barcode.strip().lower()
     numeric_only = re.sub(r"\D", "", clean)
-    candidates = [f"milestone-{clean}"]
+    primary_handle = f"milestone-{clean}"
+    candidates = [primary_handle]
     if numeric_only and f"milestone-{numeric_only}" not in candidates:
         candidates.append(f"milestone-{numeric_only}")
 
@@ -175,7 +173,7 @@ def find_existing_milestone_id(barcode: str) -> tuple[str | None, str]:
         if res.get("metaobjectByHandle"):
             return res["metaobjectByHandle"]["id"], handle
 
-    return None, candidates[0]
+    return None, primary_handle
 
 
 def upsert_milestone(
@@ -201,7 +199,7 @@ def upsert_milestone(
           }
         }"""
         res = graphql_request(mutation, {"id": existing_id, "fields": fields})
-        errors = res.get("metaobjectUpdate", {}).get("userErrors", [])
+        errors = res.get("metaobjectUpdate", {}).get("userErrors", list())
         action = "UPDATED"
     else:
         mutation = """mutation CreateMilestone($handle: String!, $fields: [MetaobjectFieldInput!]!) {
@@ -210,7 +208,7 @@ def upsert_milestone(
           }
         }"""
         res = graphql_request(mutation, {"handle": handle, "fields": fields})
-        errors = res.get("metaobjectCreate", {}).get("userErrors", [])
+        errors = res.get("metaobjectCreate", {}).get("userErrors", list())
         action = "CREATED"
 
     if errors:
@@ -265,3 +263,9 @@ def main() -> None:
                 print("Taking a 25s breather...", flush=True)
                 time.sleep(25)
 
+    print(f"Cycle complete! All {len(signups)} barcodes processed. Resetting checkpoint.", flush=True)
+    save_checkpoint(set(), finished_cycle=True)
+
+
+main()
+# End of script
